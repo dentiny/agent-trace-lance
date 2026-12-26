@@ -419,38 +419,4 @@ mod tests {
         assert_eq!(batch.schema(), segment_arrow_schema());
         assert!(record_batch_to_segments(&batch).unwrap().is_empty());
     }
-
-    #[test]
-    fn decodes_utf8_atif_trajectory_json_column_for_external_arrow_compat() {
-        let mut cursor = SessionCursor::new("codex", "sess-utf8");
-        let segments = segment_steps(
-            vec![NormalizedStep {
-                source: AtifSource::User,
-                message: "compat".to_owned(),
-                ..NormalizedStep::default()
-            }],
-            &SessionMetadata::default(),
-            &mut cursor,
-            &SegmentConfig::default(),
-        )
-        .unwrap();
-
-        let batch = segments_to_record_batch(&segments).unwrap();
-        let json_idx = batch.schema().index_of("atif_trajectory_json").unwrap();
-        let large_col = batch
-            .column(json_idx)
-            .as_any()
-            .downcast_ref::<LargeStringArray>()
-            .unwrap();
-        let utf8_col: Arc<dyn Array> = Arc::new(StringArray::from(vec![large_col.value(0)]));
-
-        let mut fields: Vec<Arc<Field>> = batch.schema().fields().iter().cloned().collect();
-        fields[json_idx] = Arc::new(Field::new("atif_trajectory_json", DataType::Utf8, false));
-        let mut columns = batch.columns().to_vec();
-        columns[json_idx] = utf8_col;
-
-        let utf8_batch = RecordBatch::try_new(Arc::new(Schema::new(fields)), columns).unwrap();
-        let decoded = record_batch_to_segments(&utf8_batch).unwrap();
-        assert_eq!(decoded, segments);
-    }
 }

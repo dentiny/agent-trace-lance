@@ -186,13 +186,13 @@ pub fn record_batch_to_segments(batch: &RecordBatch) -> Result<Vec<TraceSegment>
     let quarantined = get_bool_col(batch, "quarantined")?;
     let quarantine_reason = get_str_col(batch, "quarantine_reason")?;
     let opt_in_training = get_bool_col(batch, "opt_in_training")?;
-    let atif_trajectory_json = get_large_str_col(batch, "atif_trajectory_json")?;
+    let atif_trajectory_json = get_any_str_col(batch, "atif_trajectory_json")?;
 
     let mut segments = Vec::with_capacity(batch.num_rows());
     for row in 0..batch.num_rows() {
         let trial_uuid = parse_uuid(req_str(trial_id, row, "trial_id")?, "trial_id")?;
         let job_uuid = parse_uuid(req_str(job_id, row, "job_id")?, "job_id")?;
-        let raw_json = req_large_str(atif_trajectory_json, row, "atif_trajectory_json")?;
+        let raw_json = atif_trajectory_json.req_value(row, "atif_trajectory_json")?;
         let trajectory: AtifTrajectory = serde_json::from_str(raw_json)?;
         trajectory.validate()?;
 
@@ -239,11 +239,38 @@ fn get_str_col<'a>(batch: &'a RecordBatch, name: &str) -> Result<&'a StringArray
         .ok_or_else(|| LanceTraceError::InvalidInput(format!("column '{name}' is not Utf8")))
 }
 
-fn get_large_str_col<'a>(batch: &'a RecordBatch, name: &str) -> Result<&'a LargeStringArray> {
-    col_by_name(batch, name)?
-        .as_any()
-        .downcast_ref::<LargeStringArray>()
-        .ok_or_else(|| LanceTraceError::InvalidInput(format!("column '{name}' is not LargeUtf8")))
+enum StringCol<'a> {
+    Utf8(&'a StringArray),
+    LargeUtf8(&'a LargeStringArray),
+}
+
+impl<'a> StringCol<'a> {
+    fn req_value(&self, row: usize, name: &str) -> Result<&'a str> {
+        match self {
+            Self::Utf8(col) => req_str(col, row, name),
+            Self::LargeUtf8(col) => {
+                if col.is_null(row) {
+                    return Err(LanceTraceError::InvalidInput(format!(
+                        "column '{name}' is null at row {row}"
+                    )));
+                }
+                Ok(col.value(row))
+            }
+        }
+    }
+}
+
+fn get_any_str_col<'a>(batch: &'a RecordBatch, name: &str) -> Result<StringCol<'a>> {
+    let col = col_by_name(batch, name)?;
+    if let Some(large) = col.as_any().downcast_ref::<LargeStringArray>() {
+        return Ok(StringCol::LargeUtf8(large));
+    }
+    if let Some(small) = col.as_any().downcast_ref::<StringArray>() {
+        return Ok(StringCol::Utf8(small));
+    }
+    Err(LanceTraceError::InvalidInput(format!(
+        "column '{name}' is neither LargeUtf8 nor Utf8"
+    )))
 }
 
 fn get_i32_col<'a>(batch: &'a RecordBatch, name: &str) -> Result<&'a Int32Array> {
@@ -271,15 +298,6 @@ fn req_str<'a>(col: &'a StringArray, row: usize, name: &str) -> Result<&'a str> 
 
 fn opt_str(col: &StringArray, row: usize) -> Option<String> {
     (!col.is_null(row)).then(|| col.value(row).to_owned())
-}
-
-fn req_large_str<'a>(col: &'a LargeStringArray, row: usize, name: &str) -> Result<&'a str> {
-    if col.is_null(row) {
-        return Err(LanceTraceError::InvalidInput(format!(
-            "column '{name}' is null at row {row}"
-        )));
-    }
-    Ok(col.value(row))
 }
 
 fn req_i32(col: &Int32Array, row: usize, name: &str) -> Result<i32> {
@@ -400,5 +418,39 @@ mod tests {
         assert_eq!(batch.num_rows(), 0);
         assert_eq!(batch.schema(), segment_arrow_schema());
         assert!(record_batch_to_segments(&batch).unwrap().is_empty());
+    }
+
+    #[test]
+    fn decodes_utf8_atif_trajectory_json_column_for_external_arrow_compat() {
+        let mut cursor = SessionCursor::new("codex", "sess-utf8");
+        let segments = segment_steps(
+            vec![NormalizedStep {
+                source: AtifSource::User,
+                message: "compat".to_owned(),
+                ..NormalizedStep::default()
+            }],
+            &SessionMetadata::default(),
+            &mut cursor,
+            &SegmentConfig::default(),
+        )
+        .unwrap();
+
+        let batch = segments_to_record_batch(&segments).unwrap();
+        let json_idx = batch.schema().index_of("atif_trajectory_json").unwrap();
+        let large_col = batch
+            .column(json_idx)
+            .as_any()
+            .downcast_ref::<LargeStringArray>()
+            .unwrap();
+        let utf8_col: Arc<dyn Array> = Arc::new(StringArray::from(vec![large_col.value(0)]));
+
+        let mut fields: Vec<Arc<Field>> = batch.schema().fields().iter().cloned().collect();
+        fields[json_idx] = Arc::new(Field::new("atif_trajectory_json", DataType::Utf8, false));
+        let mut columns = batch.columns().to_vec();
+        columns[json_idx] = utf8_col;
+
+        let utf8_batch = RecordBatch::try_new(Arc::new(Schema::new(fields)), columns).unwrap();
+        let decoded = record_batch_to_segments(&utf8_batch).unwrap();
+        assert_eq!(decoded, segments);
     }
 }

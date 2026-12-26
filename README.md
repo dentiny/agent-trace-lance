@@ -265,9 +265,11 @@ fn arrow_roundtrip(segments: &[TraceSegment]) -> agent_trace_lance::Result<()> {
 | `segments_to_record_batch(segments)` | Encode `&[TraceSegment]` into an Arrow `RecordBatch` |
 | `record_batch_to_segments(batch)` | Decode an Arrow `RecordBatch` back into validated `Vec<TraceSegment>` |
 | `append_segments(uri, segments)` | Create or append segments to a Lance dataset and return `Vec<WrittenSegmentReceipt>` |
-| `read_segments(uri)` | Stream and decode all `TraceSegment`s from a Lance dataset |
-| `compact_dataset(uri, options)` | Compact small fragments in-place and return a `CompactionReport` |
-| `compact_staging_to_target(staging, target, exclude_quarantined)` | Promote deduplicated (and optionally non-quarantined) segments to a compacted target dataset |
+| `read_segments(target)` | Stream and decode all `TraceSegment`s from a Lance dataset |
+| `read_segments_by_ids(target, trajectory_ids)` | Read only segments matching specific `trajectory_id`s via SQL `IN` filter |
+| `compact_dataset(target, options)` | Compact small fragments in-place and return a `CompactionReport` |
+| `promote_segments_to_target(staging, target, ids, policy)` | Selectively promote uncompacted segments when `CompactionPolicy` threshold is met |
+| `compact_staging_to_target(staging, target, exclude_quarantined)` | Convenience wrapper promoting all eligible segments with default `CompactionPolicy` |
 
 ## Arrow / Lance Schema
 

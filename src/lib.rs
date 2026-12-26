@@ -67,6 +67,7 @@ pub use segment::{
     DEFAULT_REDACTION_VERSION,
 };
 pub use writer::{
-    append_segments, compact_dataset, compact_staging_to_target, read_segments, CompactionReport,
-    LanceTarget, WrittenSegmentReceipt,
+    append_segments, compact_dataset, compact_staging_to_target, promote_segments_to_target,
+    read_segments, read_segments_by_ids, CompactionPolicy, CompactionReport, LanceTarget,
+    WrittenSegmentReceipt,
 };

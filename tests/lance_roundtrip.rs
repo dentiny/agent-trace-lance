@@ -1,7 +1,8 @@
 use agent_trace_core::{AtifMetrics, AtifSource, NormalizedStep, SessionMetadata};
 use agent_trace_lance::{
-    append_segments, compact_dataset, compact_staging_to_target, read_segments, segment_steps,
-    LanceTarget, SegmentConfig, SessionCursor,
+    append_segments, compact_dataset, compact_staging_to_target, promote_segments_to_target,
+    read_segments, read_segments_by_ids, segment_steps, CompactionPolicy, LanceTarget,
+    SegmentConfig, SessionCursor,
 };
 use lance::Dataset;
 use tempfile::TempDir;
@@ -214,4 +215,65 @@ async fn lance_target_with_storage_options_roundtrips_cleanly() {
 
     let read_back = read_segments(&target).await.unwrap();
     assert_eq!(read_back, segs);
+}
+
+#[tokio::test]
+async fn promote_segments_honors_compaction_policy_and_selective_ids() {
+    let dir = TempDir::new().unwrap();
+    let staging_uri = dir.path().join("staging.lance");
+    let target_uri = dir.path().join("compacted.lance");
+    let staging = staging_uri.to_str().unwrap();
+    let target = target_uri.to_str().unwrap();
+
+    let mut cursor = SessionCursor::new("claude-code", "sess'quoted");
+    let config = SegmentConfig {
+        max_steps_per_segment: 1,
+        ..SegmentConfig::default()
+    };
+    let segs = segment_steps(
+        vec![
+            step(AtifSource::User, "m0", "2026-12-25T13:00:00Z", None),
+            step(AtifSource::Agent, "m1", "2026-12-25T13:00:01Z", Some(10)),
+            step(AtifSource::User, "m2", "2026-12-25T13:00:02Z", None),
+        ],
+        &SessionMetadata::default(),
+        &mut cursor,
+        &config,
+    )
+    .unwrap();
+    append_segments(staging, &segs).await.unwrap();
+
+    // Selective read by IDs (including a trajectory_id containing a single quote).
+    let subset_ids = vec![segs[0].trajectory_id.clone(), segs[2].trajectory_id.clone()];
+    let fetched = read_segments_by_ids(staging, &subset_ids).await.unwrap();
+    assert_eq!(fetched.len(), 2);
+    assert_eq!(fetched[0], segs[0]);
+    assert_eq!(fetched[1], segs[2]);
+
+    // Policy requires at least 3 segments, so promoting 2 does not trigger compaction yet.
+    let policy_3 = CompactionPolicy {
+        min_segments_to_compact: 3,
+        exclude_quarantined: true,
+        target_rows_per_fragment: Some(1_000),
+    };
+    let deferred = promote_segments_to_target(staging, target, Some(&subset_ids), &policy_3)
+        .await
+        .unwrap();
+    assert!(deferred.is_empty());
+    assert!(!target_uri.exists());
+
+    // Lower threshold to 2: promotes only the requested 2 IDs.
+    let policy_2 = CompactionPolicy {
+        min_segments_to_compact: 2,
+        ..policy_3
+    };
+    let promoted = promote_segments_to_target(staging, target, Some(&subset_ids), &policy_2)
+        .await
+        .unwrap();
+    assert_eq!(promoted.len(), 2);
+    assert_eq!(promoted[0].trajectory_id, segs[0].trajectory_id);
+    assert_eq!(promoted[1].trajectory_id, segs[2].trajectory_id);
+
+    let target_rows = read_segments(target).await.unwrap();
+    assert_eq!(target_rows, vec![segs[0].clone(), segs[2].clone()]);
 }

@@ -1,0 +1,2 @@
+{"timestamp":"2026-12-25T13:00:00Z","role":"user","parts":[{"text":"grep foo"}]}
+{"timestamp":"2026-12-25T13:00:01Z","role":"model","model":"gemini-3","parts":[{"thought":true,"text":"plan"},{"text":"found"},{"functionCall":{"id":"fc_1","name":"grep","args":{"q":"foo"}}}],"usageMetadata":{"promptTokenCount":50,"cachedContentTokenCount":10,"candidatesTokenCount":12}}

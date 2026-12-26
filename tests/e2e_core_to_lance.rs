@@ -1,3 +1,7 @@
+use std::fs::File;
+use std::io::{BufRead, BufReader};
+use std::path::{Path, PathBuf};
+
 use agent_trace_core::{create_normalizer, AtifSource, NormalizedStep, SessionMetadata};
 use agent_trace_lance::{
     append_segments, compact_staging_to_target, read_segments, segment_steps, SegmentConfig,
@@ -5,12 +9,23 @@ use agent_trace_lance::{
 };
 use tempfile::TempDir;
 
-fn parse_raw_lines(harness: &str, lines: &[&str]) -> (Vec<NormalizedStep>, SessionMetadata) {
+fn fixture_path(file: &str) -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("testdata")
+        .join(file)
+}
+
+fn parse_fixture(harness: &str, file: &str) -> (Vec<NormalizedStep>, SessionMetadata) {
     let normalizer = create_normalizer(harness);
+    let reader = BufReader::new(File::open(fixture_path(file)).unwrap());
     let mut steps = Vec::new();
     let mut metadata = SessionMetadata::default();
-    for line in lines {
-        let parsed = normalizer.parse_line(line).unwrap();
+    for line in reader.lines() {
+        let line = line.unwrap();
+        if line.trim().is_empty() {
+            continue;
+        }
+        let parsed = normalizer.parse_line(&line).unwrap();
         if let Some(meta) = parsed.metadata {
             metadata.merge_from(&meta);
         }
@@ -27,25 +42,6 @@ async fn multi_harness_core_normalize_segment_stage_and_compact_e2e() {
     let staging = staging_uri.to_str().unwrap();
     let compacted = compacted_uri.to_str().unwrap();
 
-    let claude_lines = [
-        r#"{"type":"user","timestamp":"2026-12-25T10:00:00Z","sessionId":"cc-1","cwd":"/repo","gitBranch":"main","message":{"role":"user","content":"Check parser.rs"}}"#,
-        r#"{"type":"assistant","timestamp":"2026-12-25T10:00:01Z","sessionId":"cc-1","cwd":"/repo","costUSD":0.015,"message":{"role":"assistant","model":"claude-sonnet-4","content":[{"type":"thinking","thinking":"inspect"},{"type":"text","text":"reading"},{"type":"tool_use","id":"tu_1","name":"Read","input":{"path":"parser.rs"}}],"usage":{"input_tokens":100,"cache_read_input_tokens":40,"output_tokens":25}}}"#,
-        r#"{"type":"user","timestamp":"2026-12-25T10:00:02Z","sessionId":"cc-1","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"tu_1","content":"fn parse() {}"}]}}"#,
-    ];
-    let codex_lines = [
-        r#"{"type":"session_meta","timestamp":"2026-12-25T11:00:00Z","payload":{"id":"cx-1","cwd":"/repo","model":"gpt-5","git":{"repository_url":"https://github.com/org/repo","branch":"feat"}}}"#,
-        r#"{"type":"response_item","timestamp":"2026-12-25T11:00:01Z","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"fix bug"}]}}"#,
-        r#"{"type":"response_item","timestamp":"2026-12-25T11:00:02Z","payload":{"type":"function_call","call_id":"call_1","name":"shell","arguments":"{\"cmd\":\"cargo test\"}"}}"#,
-    ];
-    let cursor_lines = [
-        r#"{"role":"user","timestamp":"2026-12-25T12:00:00Z","cwd":"/repo","message":{"content":[{"type":"text","text":"explain lib.rs"}]}}"#,
-        r#"{"role":"assistant","timestamp":"2026-12-25T12:00:01Z","message":{"model":"claude-opus-4","content":[{"type":"text","text":"exports public API"}],"usage":{"input_tokens":64,"output_tokens":18}}}"#,
-    ];
-    let antigravity_lines = [
-        r#"{"timestamp":"2026-12-25T13:00:00Z","role":"user","parts":[{"text":"grep foo"}]}"#,
-        r#"{"timestamp":"2026-12-25T13:00:01Z","role":"model","model":"gemini-3","parts":[{"thought":true,"text":"plan"},{"text":"found"},{"functionCall":{"id":"fc_1","name":"grep","args":{"q":"foo"}}}],"usageMetadata":{"promptTokenCount":50,"cachedContentTokenCount":10,"candidatesTokenCount":12}}"#,
-    ];
-
     let config = SegmentConfig {
         max_steps_per_segment: 2,
         user_id: Some("engineer-1".to_owned()),
@@ -54,16 +50,16 @@ async fn multi_harness_core_normalize_segment_stage_and_compact_e2e() {
         ..SegmentConfig::default()
     };
 
-    let fixtures: [(&str, &str, &[&str]); 4] = [
-        ("claude-code", "cc-1", &claude_lines),
-        ("codex", "cx-1", &codex_lines),
-        ("cursor", "cur-1", &cursor_lines),
-        ("antigravity", "ag-1", &antigravity_lines),
+    let fixtures = [
+        ("claude-code", "cc-1", "claude_code.jsonl"),
+        ("codex", "cx-1", "codex.jsonl"),
+        ("cursor", "cur-1", "cursor.jsonl"),
+        ("antigravity", "ag-1", "antigravity.jsonl"),
     ];
 
     let mut total_staged = 0usize;
-    for (harness, session_id, lines) in fixtures {
-        let (steps, meta) = parse_raw_lines(harness, lines);
+    for (harness, session_id, file) in fixtures {
+        let (steps, meta) = parse_fixture(harness, file);
         let mut cursor = SessionCursor::new(harness, session_id);
         let segments = segment_steps(steps, &meta, &mut cursor, &config).unwrap();
         let receipts = append_segments(staging, &segments).await.unwrap();

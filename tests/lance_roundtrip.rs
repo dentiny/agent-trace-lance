@@ -1,7 +1,7 @@
 use agent_trace_core::{AtifMetrics, AtifSource, NormalizedStep, SessionMetadata};
 use agent_trace_lance::{
     append_segments, compact_dataset, compact_staging_to_target, read_segments, segment_steps,
-    SegmentConfig, SessionCursor,
+    LanceTarget, SegmentConfig, SessionCursor,
 };
 use lance::Dataset;
 use tempfile::TempDir;
@@ -186,4 +186,32 @@ async fn compact_staging_to_target_filters_quarantined_and_deduplicates() {
     assert!(compact_staging_to_target(staging_str, staging_str, true)
         .await
         .is_err());
+}
+
+#[tokio::test]
+async fn lance_target_with_storage_options_roundtrips_cleanly() {
+    let dir = TempDir::new().unwrap();
+    let target = LanceTarget::new(dir.path().join("with_opts.lance").to_str().unwrap())
+        .with_option("allow_http", "true");
+
+    let mut cursor = SessionCursor::new("cursor", "sess-opts");
+    let segs = segment_steps(
+        vec![step(
+            AtifSource::User,
+            "hello",
+            "2026-12-25T12:00:00Z",
+            None,
+        )],
+        &SessionMetadata::default(),
+        &mut cursor,
+        &SegmentConfig::default(),
+    )
+    .unwrap();
+
+    let receipts = append_segments(&target, &segs).await.unwrap();
+    assert_eq!(receipts.len(), 1);
+    assert_eq!(receipts[0].lance_uri, target.uri);
+
+    let read_back = read_segments(&target).await.unwrap();
+    assert_eq!(read_back, segs);
 }

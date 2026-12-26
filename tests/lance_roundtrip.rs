@@ -1,9 +1,8 @@
 use agent_trace_core::{AtifMetrics, AtifSource, NormalizedStep, SessionMetadata};
 use agent_trace_lance::{
-    append_segments, compact_dataset, read_segments, segment_steps, CompactionOptions, LanceTarget,
-    SegmentConfig, SessionCursor,
+    append_segments, compact_dataset, dataset_stats, read_segments, segment_steps,
+    CompactionOptions, DatasetStats, LanceTarget, SegmentConfig, SessionCursor,
 };
-use lance::Dataset;
 use tempfile::TempDir;
 
 fn step(source: AtifSource, msg: &str, ts: &str, tokens: Option<i64>) -> NormalizedStep {
@@ -44,6 +43,7 @@ async fn create_append_read_and_compact_in_place() {
     // Empty append is a no-op and does not create a dataset.
     assert!(append_segments(uri_str, &[]).await.unwrap().is_empty());
     assert!(!uri.exists());
+    assert_eq!(dataset_stats(uri_str).await.unwrap(), None);
 
     // Batch 1: creates dataset with 2 segments (offsets 0, 1).
     let segs1 = segment_steps(
@@ -63,6 +63,14 @@ async fn create_append_read_and_compact_in_place() {
     assert_eq!(r1[1].row_offset, 1);
     assert_eq!(r1[0].lance_version, 1);
     assert_eq!(r1[0].trajectory_id, "claude-code:sess-1:0");
+    assert_eq!(
+        dataset_stats(uri_str).await.unwrap(),
+        Some(DatasetStats {
+            lance_version: 1,
+            row_count: 2,
+            fragment_count: 1,
+        })
+    );
 
     // Batch 2: appends 1 more segment (offset 2, version 2).
     let segs2 = segment_steps(
@@ -84,8 +92,14 @@ async fn create_append_read_and_compact_in_place() {
     assert_eq!(r2[0].trajectory_id, "claude-code:sess-1:2");
 
     // Two appends created 2 fragments; Lance SDK compaction consolidates them into 1.
-    let ds_before = Dataset::open(uri_str).await.unwrap();
-    assert_eq!(ds_before.get_fragments().len(), 2);
+    assert_eq!(
+        dataset_stats(uri_str).await.unwrap(),
+        Some(DatasetStats {
+            lance_version: 2,
+            row_count: 3,
+            fragment_count: 2,
+        })
+    );
 
     let opts = CompactionOptions {
         target_rows_per_fragment: 1_000,
@@ -96,8 +110,14 @@ async fn create_append_read_and_compact_in_place() {
     assert_eq!(report.fragments_added, 1);
     assert!(report.lance_version > r2[0].lance_version);
 
-    let ds_after = Dataset::open(uri_str).await.unwrap();
-    assert_eq!(ds_after.get_fragments().len(), 1);
+    assert_eq!(
+        dataset_stats(uri_str).await.unwrap(),
+        Some(DatasetStats {
+            lance_version: report.lance_version,
+            row_count: 3,
+            fragment_count: 1,
+        })
+    );
 
     // Full lossless roundtrip check.
     let mut expected = segs1;
@@ -129,6 +149,11 @@ async fn lance_target_with_storage_options_roundtrips_cleanly() {
     let receipts = append_segments(&target, &segs).await.unwrap();
     assert_eq!(receipts.len(), 1);
     assert_eq!(receipts[0].lance_uri, target.uri);
+
+    let stats = dataset_stats(&target).await.unwrap().unwrap();
+    assert_eq!(stats.row_count, 1);
+    assert_eq!(stats.fragment_count, 1);
+    assert_eq!(stats.lance_version, receipts[0].lance_version);
 
     let read_back = read_segments(&target).await.unwrap();
     assert_eq!(read_back, segs);

@@ -137,6 +137,18 @@ pub struct WrittenSegmentReceipt {
     pub lance_version: u64,
 }
 
+/// Lightweight metadata snapshot of an existing Lance dataset for compaction triggers and
+/// status reporting without scanning segment rows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct DatasetStats {
+    /// Current committed Lance dataset version.
+    pub lance_version: u64,
+    /// Total number of segment rows currently stored in the dataset.
+    pub row_count: usize,
+    /// Total number of data fragments currently backing the dataset.
+    pub fragment_count: usize,
+}
+
 /// Summary returned after compacting fragments via Lance's native `compact_files`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct CompactionReport {
@@ -238,6 +250,37 @@ pub async fn read_segments(target: impl Into<LanceTarget>) -> Result<Vec<TraceSe
         segments.extend(record_batch_to_segments(&batch)?);
     }
     Ok(segments)
+}
+
+/// Return lightweight manifest statistics for an existing Lance dataset at `target`, or `Ok(None)`
+/// if the dataset has not been created yet.
+///
+/// Reads dataset metadata only (no segment scan), making it suitable for fragment-count
+/// compaction triggers and background status checks.
+///
+/// # Errors
+///
+/// Returns [`LanceTraceError::InvalidInput`] if `target.uri` is blank, or
+/// [`LanceTraceError::Lance`] if opening or inspecting the dataset fails for reasons other than
+/// the dataset not existing yet.
+pub async fn dataset_stats(target: impl Into<LanceTarget>) -> Result<Option<DatasetStats>> {
+    let target = target.into();
+    target.validate("uri")?;
+    let dataset = match target.open_dataset().await {
+        Ok(ds) => ds,
+        Err(lance::Error::DatasetNotFound { .. } | lance::Error::NotFound { .. }) => {
+            return Ok(None);
+        }
+        Err(err) => return Err(err.into()),
+    };
+
+    let row_count = dataset.count_rows(None).await?;
+    let fragment_count = dataset.count_fragments();
+    Ok(Some(DatasetStats {
+        lance_version: dataset.version_id(),
+        row_count,
+        fragment_count,
+    }))
 }
 
 /// Compact fragments in-place on an existing Lance dataset via Lance's native `compact_files`.

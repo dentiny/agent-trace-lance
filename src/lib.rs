@@ -60,6 +60,6 @@ pub use segment::{
     DEFAULT_REDACTION_VERSION,
 };
 pub use writer::{
-    append_segments, compact_dataset, read_segments, CompactionReport, LanceTarget,
-    WrittenSegmentReceipt,
+    append_segments, compact_dataset, dataset_stats, read_segments, CompactionReport, DatasetStats,
+    LanceTarget, WrittenSegmentReceipt,
 };

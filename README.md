@@ -236,6 +236,7 @@ fn arrow_roundtrip(segments: &[TraceSegment]) -> agent_trace_lance::Result<()> {
 | `segments_to_record_batch(segments)` | Encode `&[TraceSegment]` into an Arrow `RecordBatch` |
 | `record_batch_to_segments(batch)` | Decode an Arrow `RecordBatch` back into validated `Vec<TraceSegment>` |
 | `append_segments(target, segments)` | Create or append segments to a Lance dataset and return `Vec<WrittenSegmentReceipt>` |
+| `dataset_stats(target)` | Inspect manifest metadata (`lance_version`, `row_count`, `fragment_count`) without scanning rows |
 | `read_segments(target)` | Stream and decode all `TraceSegment`s from a Lance dataset |
 | `compact_dataset(target, options)` | Compact fragments in-place via Lance SDK's `compact_files` and return a `CompactionReport` |
 

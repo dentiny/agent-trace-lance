@@ -1,7 +1,7 @@
 use agent_trace_core::{AtifMetrics, AtifSource, NormalizedStep, SessionMetadata};
 use agent_trace_lance::{
-    append_segments, compact_dataset, compact_staging_to_target, read_segments, segment_steps,
-    LanceTarget, SegmentConfig, SessionCursor,
+    append_segments, compact_dataset, read_segments, segment_steps, CompactionOptions, LanceTarget,
+    SegmentConfig, SessionCursor,
 };
 use lance::Dataset;
 use tempfile::TempDir;
@@ -24,7 +24,7 @@ fn step(source: AtifSource, msg: &str, ts: &str, tokens: Option<i64>) -> Normali
 #[tokio::test]
 async fn create_append_read_and_compact_in_place() {
     let dir = TempDir::new().unwrap();
-    let uri = dir.path().join("staging.lance");
+    let uri = dir.path().join("traces.lance");
     let uri_str = uri.to_str().unwrap();
 
     let mut cursor = SessionCursor::new("claude-code", "sess-1");
@@ -83,11 +83,15 @@ async fn create_append_read_and_compact_in_place() {
     assert_eq!(r2[0].lance_version, 2);
     assert_eq!(r2[0].trajectory_id, "claude-code:sess-1:2");
 
-    // Two appends created 2 fragments; in-place compaction consolidates them into 1.
+    // Two appends created 2 fragments; Lance SDK compaction consolidates them into 1.
     let ds_before = Dataset::open(uri_str).await.unwrap();
     assert_eq!(ds_before.get_fragments().len(), 2);
 
-    let report = compact_dataset(uri_str, None).await.unwrap();
+    let opts = CompactionOptions {
+        target_rows_per_fragment: 1_000,
+        ..CompactionOptions::default()
+    };
+    let report = compact_dataset(uri_str, Some(opts)).await.unwrap();
     assert_eq!(report.fragments_removed, 2);
     assert_eq!(report.fragments_added, 1);
     assert!(report.lance_version > r2[0].lance_version);
@@ -100,92 +104,6 @@ async fn create_append_read_and_compact_in_place() {
     expected.extend(segs2);
     let read_back = read_segments(uri_str).await.unwrap();
     assert_eq!(read_back, expected);
-}
-
-#[tokio::test]
-async fn compact_staging_to_target_filters_quarantined_and_deduplicates() {
-    let dir = TempDir::new().unwrap();
-    let staging_uri = dir.path().join("staging.lance");
-    let target_uri = dir.path().join("compacted.lance");
-    let staging_str = staging_uri.to_str().unwrap();
-    let target_str = target_uri.to_str().unwrap();
-
-    let mut cursor = SessionCursor::new("codex", "sess-promo");
-    let config = SegmentConfig {
-        max_steps_per_segment: 1,
-        redaction_version: "redact-v1".to_owned(),
-        ..SegmentConfig::default()
-    };
-
-    let mut segs = segment_steps(
-        vec![
-            step(AtifSource::User, "safe-1", "2026-12-25T11:00:00Z", None),
-            step(
-                AtifSource::Agent,
-                "secret-leak",
-                "2026-12-25T11:00:01Z",
-                Some(20),
-            ),
-            step(AtifSource::User, "safe-2", "2026-12-25T11:00:02Z", None),
-        ],
-        &SessionMetadata::default(),
-        &mut cursor,
-        &config,
-    )
-    .unwrap();
-    segs[1].quarantined = true;
-    segs[1].quarantine_reason = Some("detected aws secret key".to_owned());
-
-    append_segments(staging_str, &segs).await.unwrap();
-
-    // First promotion skips the quarantined middle segment.
-    let promoted = compact_staging_to_target(staging_str, target_str, true)
-        .await
-        .unwrap();
-    assert_eq!(promoted.len(), 2);
-    assert_eq!(promoted[0].trajectory_id, "codex:sess-promo:0");
-    assert_eq!(promoted[0].row_offset, 0);
-    assert_eq!(promoted[1].trajectory_id, "codex:sess-promo:2");
-    assert_eq!(promoted[1].row_offset, 1);
-
-    // Second run with no new staging rows is idempotent (deduplicated by trajectory_id).
-    let second_run = compact_staging_to_target(staging_str, target_str, true)
-        .await
-        .unwrap();
-    assert!(second_run.is_empty());
-
-    // Appending a new clean segment to staging promotes only the new segment and compacts target.
-    let segs_more = segment_steps(
-        vec![step(
-            AtifSource::Agent,
-            "safe-3",
-            "2026-12-25T11:00:03Z",
-            Some(30),
-        )],
-        &SessionMetadata::default(),
-        &mut cursor,
-        &config,
-    )
-    .unwrap();
-    append_segments(staging_str, &segs_more).await.unwrap();
-
-    let promoted2 = compact_staging_to_target(staging_str, target_str, true)
-        .await
-        .unwrap();
-    assert_eq!(promoted2.len(), 1);
-    assert_eq!(promoted2[0].trajectory_id, "codex:sess-promo:3");
-    assert_eq!(promoted2[0].row_offset, 2);
-
-    let target_rows = read_segments(target_str).await.unwrap();
-    assert_eq!(target_rows.len(), 3);
-    assert_eq!(target_rows[0], segs[0]);
-    assert_eq!(target_rows[1], segs[2]);
-    assert_eq!(target_rows[2], segs_more[0]);
-
-    // Passing identical URIs is rejected cleanly.
-    assert!(compact_staging_to_target(staging_str, staging_str, true)
-        .await
-        .is_err());
 }
 
 #[tokio::test]

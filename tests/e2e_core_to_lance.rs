@@ -4,8 +4,7 @@ use std::path::{Path, PathBuf};
 
 use agent_trace_core::{create_normalizer, AtifSource, NormalizedStep, SessionMetadata};
 use agent_trace_lance::{
-    append_segments, compact_staging_to_target, read_segments, segment_steps, SegmentConfig,
-    SessionCursor,
+    append_segments, compact_dataset, read_segments, segment_steps, SegmentConfig, SessionCursor,
 };
 use tempfile::TempDir;
 
@@ -35,12 +34,10 @@ fn parse_fixture(harness: &str, file: &str) -> (Vec<NormalizedStep>, SessionMeta
 }
 
 #[tokio::test]
-async fn multi_harness_core_normalize_segment_stage_and_compact_e2e() {
+async fn multi_harness_core_normalize_segment_append_and_compact_e2e() {
     let dir = TempDir::new().unwrap();
-    let staging_uri = dir.path().join("staging.lance");
-    let compacted_uri = dir.path().join("compacted.lance");
-    let staging = staging_uri.to_str().unwrap();
-    let compacted = compacted_uri.to_str().unwrap();
+    let dataset_uri = dir.path().join("traces.lance");
+    let dataset = dataset_uri.to_str().unwrap();
 
     let config = SegmentConfig {
         max_steps_per_segment: 2,
@@ -57,25 +54,25 @@ async fn multi_harness_core_normalize_segment_stage_and_compact_e2e() {
         ("antigravity", "ag-1", "antigravity.jsonl"),
     ];
 
-    let mut total_staged = 0usize;
+    let mut total_written = 0usize;
     for (harness, session_id, file) in fixtures {
         let (steps, meta) = parse_fixture(harness, file);
         let mut cursor = SessionCursor::new(harness, session_id);
         let segments = segment_steps(steps, &meta, &mut cursor, &config).unwrap();
-        let receipts = append_segments(staging, &segments).await.unwrap();
+        let receipts = append_segments(dataset, &segments).await.unwrap();
         assert_eq!(receipts.len(), segments.len());
-        total_staged += segments.len();
+        total_written += segments.len();
     }
 
     // claude-code (3 steps -> 2 segs), codex (2 steps -> 1 seg), cursor (2 steps -> 1 seg), antigravity (2 steps -> 1 seg)
-    assert_eq!(total_staged, 5);
+    assert_eq!(total_written, 5);
 
-    let compacted_receipts = compact_staging_to_target(staging, compacted, true)
-        .await
-        .unwrap();
-    assert_eq!(compacted_receipts.len(), 5);
+    // Compact the 4 appended fragments into 1 via Lance SDK.
+    let report = compact_dataset(dataset, None).await.unwrap();
+    assert_eq!(report.fragments_removed, 4);
+    assert_eq!(report.fragments_added, 1);
 
-    let stored = read_segments(compacted).await.unwrap();
+    let stored = read_segments(dataset).await.unwrap();
     assert_eq!(stored.len(), 5);
     for seg in &stored {
         seg.trajectory.validate().unwrap();

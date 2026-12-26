@@ -5,7 +5,7 @@ Pure safe Rust library (`unsafe_code = "forbid"`) for segmenting [`agent-trace-c
 Part of the `agent-trace` stack:
 - [`agent-trace-tail`](https://crates.io/crates/agent-trace-tail) — discover local agent logs and incrementally tail JSONL deltas
 - [`agent-trace-core`](https://crates.io/crates/agent-trace-core) — normalize multi-harness JSONL into validated ATIF-v1.8 trajectories
-- **`agent-trace-lance`** — chunk trajectories into immutable segments, write to Lance staging datasets, and compact for downstream analytics or training
+- **`agent-trace-lance`** — chunk trajectories into immutable segments, append to Lance datasets, and compact fragments via Lance SDK
 
 ## Installation
 
@@ -35,7 +35,7 @@ agent-trace-lance = { version = "0.1", features = ["aws"] }
 
 ## Usage Guide
 
-### 1. Quick Start: Normalize, Segment, Stage, and Read Back
+### 1. Quick Start: Normalize, Segment, Append, and Read Back
 
 ```rust
 use agent_trace_core::{create_normalizer, NormalizedStep, SessionMetadata};
@@ -67,7 +67,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let segments = segment_steps(steps, &metadata, &mut cursor, &SegmentConfig::default())?;
 
     // 3. Create (first run) or append (subsequent runs) to a Lance dataset.
-    let receipts = append_segments("/tmp/staging.lance", &segments).await?;
+    let receipts = append_segments("/tmp/traces.lance", &segments).await?;
     for r in &receipts {
         println!(
             "written {} -> {} (row {}, version {})",
@@ -76,7 +76,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     // 4. Read validated ATIF-v1.8 segments back from Lance.
-    let stored = read_segments("/tmp/staging.lance").await?;
+    let stored = read_segments("/tmp/traces.lance").await?;
     assert_eq!(stored, segments);
     Ok(())
 }
@@ -84,7 +84,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 ### 2. Resumable Incremental Sync Across Runs
 
-`SessionCursor` implements `Serialize` / `Deserialize`, so you can persist it in SQLite, DuckDB, or a JSON file between runs. On the next poll, only newly appended steps are segmented with contiguous `segment_idx`, `step_start..=step_end`, and strictly increasing `step_id`s:
+`SessionCursor` implements `Serialize` / `Deserialize`, so you can persist it in DuckDB, SQLite, or JSON between runs. On the next poll, only newly appended steps are segmented with contiguous `segment_idx`, `step_start..=step_end`, and strictly increasing `step_id`s:
 
 ```rust
 use agent_trace_core::{NormalizedStep, SessionMetadata};
@@ -94,7 +94,7 @@ async fn sync_batch(
     new_steps: Vec<NormalizedStep>,
     metadata: &SessionMetadata,
     cursor: &mut SessionCursor,
-    staging_uri: &str,
+    dataset_uri: &str,
 ) -> agent_trace_lance::Result<()> {
     let config = SegmentConfig {
         max_steps_per_segment: 50,
@@ -108,68 +108,39 @@ async fn sync_batch(
 
     // `cursor` is only mutated if all segments build and validate cleanly.
     let segments = segment_steps(new_steps, metadata, cursor, &config)?;
-    let receipts = append_segments(staging_uri, &segments).await?;
+    let receipts = append_segments(dataset_uri, &segments).await?;
 
     // Persist `receipts` (trajectory_id, lance_uri, row_offset, lance_version)
-    // and the updated `cursor` (flushed_step_idx, next_segment_idx) to your catalog.
+    // and the updated `cursor` (flushed_step_idx, next_segment_idx) to your state DB.
     let _ = receipts;
     Ok(())
 }
 ```
 
-### 3. Redaction, Quarantine, and Staging-to-Compacted Promotion
+### 3. Cloud URIs (`LanceTarget`) & Native Lance SDK Compaction
 
-Because `TraceSegment` exposes `redaction_version`, `redaction_hits`, `quarantined`, and `quarantine_reason`, you can run your own secret/PII redactor before writing to staging, and then promote only clean segments into a compacted dataset:
-
-```rust
-use agent_trace_lance::{append_segments, compact_staging_to_target, TraceSegment};
-
-async fn stage_and_promote(
-    mut segments: Vec<TraceSegment>,
-    staging_uri: &str,
-    compacted_uri: &str,
-) -> agent_trace_lance::Result<()> {
-    // Example: apply external redaction / quarantine policy before writing.
-    for seg in &mut segments {
-        if seg.trajectory.steps.iter().any(|s| s.message.contains("BEGIN PRIVATE KEY")) {
-            seg.quarantined = true;
-            seg.quarantine_reason = Some("detected private key".to_owned());
-        }
-    }
-
-    // All segments (including quarantined ones) are preserved in staging for auditability.
-    append_segments(staging_uri, &segments).await?;
-
-    // Promote only non-quarantined segments into the compacted dataset.
-    // Re-running is idempotent: existing `trajectory_id`s in `compacted_uri` are skipped
-    // via a lightweight column-projected scan, and target fragments are compacted.
-    let compacted_receipts = compact_staging_to_target(staging_uri, compacted_uri, true).await?;
-    println!("promoted {} clean segment(s)", compacted_receipts.len());
-    Ok(())
-}
-```
-
-### 4. In-Place Compaction & Cloud URIs (Explicit `storage_options`)
-
-To pass explicit cloud credentials (for example translated from DuckDB `CREATE SECRET` without mutating process environment variables), wrap the URI in `LanceTarget`:
+Pass explicit cloud credentials (for example translated from DuckDB `CREATE SECRET` without mutating process environment variables) via `LanceTarget`, and delegate fragment compaction directly to Lance SDK via `compact_dataset`:
 
 ```rust
 use std::collections::HashMap;
 
-use agent_trace_lance::{append_segments, compact_dataset, CompactionOptions, LanceTarget, TraceSegment};
+use agent_trace_lance::{
+    append_segments, compact_dataset, CompactionOptions, LanceTarget, TraceSegment,
+};
 
-async fn write_and_optimize_s3(segments: &[TraceSegment]) -> agent_trace_lance::Result<()> {
+async fn write_and_compact_s3(segments: &[TraceSegment]) -> agent_trace_lance::Result<()> {
     // Pass explicit S3 credentials via `LanceTarget` (requires `features = ["aws"]`).
-    let target = LanceTarget::new("s3://my-bucket/traces/staging.lance")
-        .with_storage_options(HashMap::from([
+    let target = LanceTarget::new("s3://my-bucket/traces.lance").with_storage_options(
+        HashMap::from([
             ("aws_access_key_id".to_owned(), "AKIA...".to_owned()),
             ("aws_secret_access_key".to_owned(), "...".to_owned()),
             ("aws_region".to_owned(), "us-west-2".to_owned()),
-        ]));
+        ]),
+    );
 
     append_segments(&target, segments).await?;
 
-    // Consolidate small append fragments in-place with custom CompactionOptions.
+    // Delegate compaction directly to Lance SDK's `compact_files`.
     let opts = CompactionOptions {
         target_rows_per_fragment: 100_000,
         ..CompactionOptions::default()
@@ -183,7 +154,7 @@ async fn write_and_optimize_s3(segments: &[TraceSegment]) -> agent_trace_lance::
 }
 ```
 
-### 5. End-to-End with `agent-trace-tail` + `agent-trace-core`
+### 4. End-to-End with `agent-trace-tail` + `agent-trace-core`
 
 Combine all three crates for continuous local coding-agent collection into Lance:
 
@@ -197,7 +168,7 @@ use agent_trace_tail::{discover_streams, read_deltas, FileWatermarkState};
 async fn poll_once(
     watermarks: &mut HashMap<String, FileWatermarkState>,
     cursors: &mut HashMap<(String, String), SessionCursor>,
-    staging_uri: &str,
+    dataset_uri: &str,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let streams = discover_streams(None, None, None)?;
     let batch = read_deltas(&streams, watermarks)?;
@@ -230,13 +201,13 @@ async fn poll_once(
             .entry((harness.clone(), session_id.clone()))
             .or_insert_with(|| SessionCursor::new(harness, session_id));
         let segments = segment_steps(steps, &metadata, cursor, &config)?;
-        append_segments(staging_uri, &segments).await?;
+        append_segments(dataset_uri, &segments).await?;
     }
     Ok(())
 }
 ```
 
-### 6. Direct Apache Arrow Interop
+### 5. Direct Apache Arrow Interop
 
 If you want to feed segments into DataFusion, DuckDB, or another Arrow consumer without going through Lance I/O:
 
@@ -264,10 +235,9 @@ fn arrow_roundtrip(segments: &[TraceSegment]) -> agent_trace_lance::Result<()> {
 | `segment_arrow_schema()` | Return the cached 27-column Arrow `Schema` |
 | `segments_to_record_batch(segments)` | Encode `&[TraceSegment]` into an Arrow `RecordBatch` |
 | `record_batch_to_segments(batch)` | Decode an Arrow `RecordBatch` back into validated `Vec<TraceSegment>` |
-| `append_segments(uri, segments)` | Create or append segments to a Lance dataset and return `Vec<WrittenSegmentReceipt>` |
-| `read_segments(uri)` | Stream and decode all `TraceSegment`s from a Lance dataset |
-| `compact_dataset(uri, options)` | Compact small fragments in-place and return a `CompactionReport` |
-| `compact_staging_to_target(staging, target, exclude_quarantined)` | Promote deduplicated (and optionally non-quarantined) segments to a compacted target dataset |
+| `append_segments(target, segments)` | Create or append segments to a Lance dataset and return `Vec<WrittenSegmentReceipt>` |
+| `read_segments(target)` | Stream and decode all `TraceSegment`s from a Lance dataset |
+| `compact_dataset(target, options)` | Compact fragments in-place via Lance SDK's `compact_files` and return a `CompactionReport` |
 
 ## Arrow / Lance Schema
 

@@ -1,10 +1,10 @@
-//! Lance dataset persistence, scanning, and fragment/staging compaction for ATIF segments.
+//! Lance dataset persistence, scanning, and native Lance SDK compaction for ATIF segments.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::fmt;
 use std::sync::Arc;
 
-use arrow_array::{Array, RecordBatchIterator, StringArray};
+use arrow_array::RecordBatchIterator;
 use futures::TryStreamExt;
 use lance::dataset::builder::DatasetBuilder;
 use lance::dataset::optimize::{compact_files, CompactionOptions};
@@ -123,8 +123,6 @@ impl From<&Self> for LanceTarget {
 }
 
 /// Location receipt returned after persisting a [`TraceSegment`] into a Lance dataset.
-///
-/// Maps directly to `agent_sessions.segments.{staging,compacted}_lance_{uri,row_offset,ver}`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WrittenSegmentReceipt {
     /// Segment `trajectory_id` that was written.
@@ -139,7 +137,7 @@ pub struct WrittenSegmentReceipt {
     pub lance_version: u64,
 }
 
-/// Summary returned after compacting fragments inside a Lance dataset.
+/// Summary returned after compacting fragments via Lance's native `compact_files`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct CompactionReport {
     /// Number of small fragments rewritten/removed.
@@ -242,7 +240,7 @@ pub async fn read_segments(target: impl Into<LanceTarget>) -> Result<Vec<TraceSe
     Ok(segments)
 }
 
-/// Compact small fragments in-place on an existing Lance dataset at `target`.
+/// Compact fragments in-place on an existing Lance dataset via Lance's native `compact_files`.
 ///
 /// When `options` is `None`, Lance's default [`CompactionOptions`] are used.
 ///
@@ -268,91 +266,6 @@ pub async fn compact_dataset(
     })
 }
 
-/// Promote segments from a staging Lance dataset (`staging`) into a compacted target Lance
-/// dataset (`target`), deduplicating by `trajectory_id` and optionally excluding quarantined
-/// segments.
-///
-/// After appending newly promoted segments into `target`, an in-place fragment compaction is
-/// executed on `target` and each returned [`WrittenSegmentReceipt`] reflects the latest
-/// `lance_version`.
-///
-/// # Errors
-///
-/// Returns [`LanceTraceError::InvalidInput`] if either URI is blank or identical, or propagates
-/// Lance/Arrow/ATIF errors from reading, appending, or compacting.
-pub async fn compact_staging_to_target(
-    staging: impl Into<LanceTarget>,
-    target: impl Into<LanceTarget>,
-    exclude_quarantined: bool,
-) -> Result<Vec<WrittenSegmentReceipt>> {
-    let staging = staging.into();
-    let target = target.into();
-    staging.validate("staging_uri")?;
-    target.validate("target_uri")?;
-    if staging.uri.trim() == target.uri.trim() {
-        return Err(LanceTraceError::InvalidInput(
-            "staging_uri and target_uri must be distinct; use compact_dataset for in-place compaction"
-                .to_owned(),
-        ));
-    }
-
-    let staging_segments = read_segments(&staging).await?;
-    let mut seen_ids = load_existing_trajectory_ids(&target).await?;
-
-    let mut to_promote = Vec::new();
-    for seg in staging_segments {
-        if exclude_quarantined && seg.quarantined {
-            continue;
-        }
-        if seen_ids.insert(seg.trajectory_id.clone()) {
-            to_promote.push(seg);
-        }
-    }
-
-    if to_promote.is_empty() {
-        return Ok(Vec::new());
-    }
-
-    let mut receipts = append_segments(&target, &to_promote).await?;
-    let report = compact_dataset(&target, None).await?;
-    for receipt in &mut receipts {
-        receipt.lance_version = report.lance_version;
-    }
-    Ok(receipts)
-}
-
-async fn load_existing_trajectory_ids(target: &LanceTarget) -> Result<HashSet<String>> {
-    let dataset = match target.open_dataset().await {
-        Ok(ds) => ds,
-        Err(lance::Error::DatasetNotFound { .. } | lance::Error::NotFound { .. }) => {
-            return Ok(HashSet::new());
-        }
-        Err(err) => return Err(err.into()),
-    };
-
-    let mut scanner = dataset.scan();
-    scanner.project(&["trajectory_id"])?;
-    let mut stream = scanner.try_into_stream().await?;
-
-    let mut ids = HashSet::new();
-    while let Some(batch) = stream.try_next().await? {
-        let col = batch
-            .column_by_name("trajectory_id")
-            .and_then(|c| c.as_any().downcast_ref::<StringArray>())
-            .ok_or_else(|| {
-                LanceTraceError::InvalidInput(
-                    "target dataset missing Utf8 'trajectory_id' column".to_owned(),
-                )
-            })?;
-        for row in 0..col.len() {
-            if !col.is_null(row) {
-                ids.insert(col.value(row).to_owned());
-            }
-        }
-    }
-    Ok(ids)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -362,14 +275,14 @@ mod tests {
         let plain = LanceTarget::from("/tmp/local.lance");
         assert!(plain.object_store_params().is_none());
 
-        let cloud = LanceTarget::new("s3://bucket/staging.lance")
+        let cloud = LanceTarget::new("s3://bucket/traces.lance")
             .with_option("aws_access_key_id", "AKIA_FAKE")
             .with_option("aws_secret_access_key", "super-secret-value")
             .with_option("aws_region", "us-west-2");
 
         assert!(cloud.object_store_params().is_some());
         let debug_str = format!("{cloud:?}");
-        assert!(debug_str.contains("s3://bucket/staging.lance"));
+        assert!(debug_str.contains("s3://bucket/traces.lance"));
         assert!(debug_str.contains("aws_access_key_id"));
         assert!(debug_str.contains("aws_secret_access_key"));
         assert!(!debug_str.contains("super-secret-value"));

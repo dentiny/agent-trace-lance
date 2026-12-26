@@ -149,27 +149,36 @@ async fn stage_and_promote(
 }
 ```
 
-### 4. In-Place Compaction & Cloud URIs
+### 4. In-Place Compaction & Cloud URIs (Explicit `storage_options`)
 
-To consolidate many small append fragments directly in place on a dataset (local path or cloud URI with the corresponding feature enabled):
+To pass explicit cloud credentials (for example translated from DuckDB `CREATE SECRET` without mutating process environment variables), wrap the URI in `LanceTarget`:
 
 ```rust
-use agent_trace_lance::{compact_dataset, CompactionOptions};
+use std::collections::HashMap;
 
-async fn optimize_table() -> agent_trace_lance::Result<()> {
-    // Local dataset with Lance default compaction options:
-    let report = compact_dataset("/tmp/staging.lance", None).await?;
-    println!(
-        "compacted {} -> {} fragments (version {})",
-        report.fragments_removed, report.fragments_added, report.lance_version
-    );
+use agent_trace_lance::{append_segments, compact_dataset, CompactionOptions, LanceTarget, TraceSegment};
 
-    // Or customize CompactionOptions (e.g. against S3 with `features = ["aws"]`):
+async fn write_and_optimize_s3(segments: &[TraceSegment]) -> agent_trace_lance::Result<()> {
+    // Pass explicit S3 credentials via `LanceTarget` (requires `features = ["aws"]`).
+    let target = LanceTarget::new("s3://my-bucket/traces/staging.lance")
+        .with_storage_options(HashMap::from([
+            ("aws_access_key_id".to_owned(), "AKIA...".to_owned()),
+            ("aws_secret_access_key".to_owned(), "...".to_owned()),
+            ("aws_region".to_owned(), "us-west-2".to_owned()),
+        ]));
+
+    append_segments(&target, segments).await?;
+
+    // Consolidate small append fragments in-place with custom CompactionOptions.
     let opts = CompactionOptions {
         target_rows_per_fragment: 100_000,
         ..CompactionOptions::default()
     };
-    let _ = compact_dataset("s3://my-bucket/traces/compacted.lance", Some(opts)).await?;
+    let report = compact_dataset(&target, Some(opts)).await?;
+    println!(
+        "compacted {} -> {} fragments (version {})",
+        report.fragments_removed, report.fragments_added, report.lance_version
+    );
     Ok(())
 }
 ```

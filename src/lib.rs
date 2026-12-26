@@ -68,5 +68,5 @@ pub use segment::{
 };
 pub use writer::{
     append_segments, compact_dataset, compact_staging_to_target, read_segments, CompactionReport,
-    WrittenSegmentReceipt,
+    LanceTarget, WrittenSegmentReceipt,
 };

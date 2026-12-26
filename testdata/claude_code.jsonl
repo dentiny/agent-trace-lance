@@ -1,0 +1,3 @@
+{"type":"user","timestamp":"2026-12-25T10:00:00Z","sessionId":"cc-1","cwd":"/repo","gitBranch":"main","message":{"role":"user","content":"Check parser.rs"}}
+{"type":"assistant","timestamp":"2026-12-25T10:00:01Z","sessionId":"cc-1","cwd":"/repo","costUSD":0.015,"message":{"role":"assistant","model":"claude-sonnet-4","content":[{"type":"thinking","thinking":"inspect"},{"type":"text","text":"reading"},{"type":"tool_use","id":"tu_1","name":"Read","input":{"path":"parser.rs"}}],"usage":{"input_tokens":100,"cache_read_input_tokens":40,"output_tokens":25}}}
+{"type":"user","timestamp":"2026-12-25T10:00:02Z","sessionId":"cc-1","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"tu_1","content":"fn parse() {}"}]}}

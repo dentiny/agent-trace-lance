@@ -84,7 +84,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 ### 2. Resumable Incremental Sync Across Runs
 
-`SessionCursor` implements `Serialize` / `Deserialize`, so you can persist it in DuckDB, SQLite, or JSON between runs. On the next poll, only newly appended steps are segmented with contiguous `segment_idx`, `step_start..=step_end`, and strictly increasing `step_id`s:
+`SessionCursor` implements `Serialize` / `Deserialize`, so you can persist it in DuckDB, SQLite, or JSON between runs. On the next poll, only newly appended steps are segmented with contiguous session-global `segment_idx` and `step_start..=step_end` columns, while each segment's standalone `atif_trajectory_json` uses strict 1-based ATIF-v1.8 `step_id`s (`1..=step_count`):
 
 ```rust
 use agent_trace_core::{NormalizedStep, SessionMetadata};

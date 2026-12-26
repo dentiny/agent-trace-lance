@@ -186,13 +186,13 @@ pub fn record_batch_to_segments(batch: &RecordBatch) -> Result<Vec<TraceSegment>
     let quarantined = get_bool_col(batch, "quarantined")?;
     let quarantine_reason = get_str_col(batch, "quarantine_reason")?;
     let opt_in_training = get_bool_col(batch, "opt_in_training")?;
-    let atif_trajectory_json = get_large_str_col(batch, "atif_trajectory_json")?;
+    let atif_trajectory_json = get_any_str_col(batch, "atif_trajectory_json")?;
 
     let mut segments = Vec::with_capacity(batch.num_rows());
     for row in 0..batch.num_rows() {
         let trial_uuid = parse_uuid(req_str(trial_id, row, "trial_id")?, "trial_id")?;
         let job_uuid = parse_uuid(req_str(job_id, row, "job_id")?, "job_id")?;
-        let raw_json = req_large_str(atif_trajectory_json, row, "atif_trajectory_json")?;
+        let raw_json = atif_trajectory_json.req_value(row, "atif_trajectory_json")?;
         let trajectory: AtifTrajectory = serde_json::from_str(raw_json)?;
         trajectory.validate()?;
 
@@ -239,11 +239,38 @@ fn get_str_col<'a>(batch: &'a RecordBatch, name: &str) -> Result<&'a StringArray
         .ok_or_else(|| LanceTraceError::InvalidInput(format!("column '{name}' is not Utf8")))
 }
 
-fn get_large_str_col<'a>(batch: &'a RecordBatch, name: &str) -> Result<&'a LargeStringArray> {
-    col_by_name(batch, name)?
-        .as_any()
-        .downcast_ref::<LargeStringArray>()
-        .ok_or_else(|| LanceTraceError::InvalidInput(format!("column '{name}' is not LargeUtf8")))
+enum StringCol<'a> {
+    Utf8(&'a StringArray),
+    LargeUtf8(&'a LargeStringArray),
+}
+
+impl<'a> StringCol<'a> {
+    fn req_value(&self, row: usize, name: &str) -> Result<&'a str> {
+        match self {
+            Self::Utf8(col) => req_str(col, row, name),
+            Self::LargeUtf8(col) => {
+                if col.is_null(row) {
+                    return Err(LanceTraceError::InvalidInput(format!(
+                        "column '{name}' is null at row {row}"
+                    )));
+                }
+                Ok(col.value(row))
+            }
+        }
+    }
+}
+
+fn get_any_str_col<'a>(batch: &'a RecordBatch, name: &str) -> Result<StringCol<'a>> {
+    let col = col_by_name(batch, name)?;
+    if let Some(large) = col.as_any().downcast_ref::<LargeStringArray>() {
+        return Ok(StringCol::LargeUtf8(large));
+    }
+    if let Some(small) = col.as_any().downcast_ref::<StringArray>() {
+        return Ok(StringCol::Utf8(small));
+    }
+    Err(LanceTraceError::InvalidInput(format!(
+        "column '{name}' is neither LargeUtf8 nor Utf8"
+    )))
 }
 
 fn get_i32_col<'a>(batch: &'a RecordBatch, name: &str) -> Result<&'a Int32Array> {
@@ -271,15 +298,6 @@ fn req_str<'a>(col: &'a StringArray, row: usize, name: &str) -> Result<&'a str> 
 
 fn opt_str(col: &StringArray, row: usize) -> Option<String> {
     (!col.is_null(row)).then(|| col.value(row).to_owned())
-}
-
-fn req_large_str<'a>(col: &'a LargeStringArray, row: usize, name: &str) -> Result<&'a str> {
-    if col.is_null(row) {
-        return Err(LanceTraceError::InvalidInput(format!(
-            "column '{name}' is null at row {row}"
-        )));
-    }
-    Ok(col.value(row))
 }
 
 fn req_i32(col: &Int32Array, row: usize, name: &str) -> Result<i32> {

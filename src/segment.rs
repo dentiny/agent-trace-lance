@@ -186,10 +186,10 @@ pub fn segment_steps(
                 model_name = Some(model.to_owned());
             }
 
-            let step_id = chunk_start
-                + i64::try_from(offset).map_err(|_| {
-                    LanceTraceError::InvalidInput("step offset overflow".to_owned())
-                })?
+            // Strict ATIF-v1.8 requires standalone trajectory `step_id`s to start at 1 and be
+            // contiguous (`1..=step_count`); global session offsets live in `step_start`/`step_end`.
+            let step_id = i64::try_from(offset)
+                .map_err(|_| LanceTraceError::InvalidInput("step offset overflow".to_owned()))?
                 + 1;
             atif_steps.push(step.into_atif_step(step_id));
         }
@@ -433,7 +433,7 @@ mod tests {
         assert_eq!(segs1[1].step_start, 2);
         assert_eq!(segs1[1].step_end, 2);
         assert_eq!(segs1[1].step_count, 1);
-        assert_eq!(segs1[1].trajectory.steps[0].step_id, 3);
+        assert_eq!(segs1[1].trajectory.steps[0].step_id, 1);
         assert_eq!(cursor.flushed_step_idx, 2);
         assert_eq!(cursor.next_segment_idx, 2);
 
@@ -450,7 +450,7 @@ mod tests {
         assert_eq!(segs2[0].segment_idx, 2);
         assert_eq!(segs2[0].step_start, 3);
         assert_eq!(segs2[0].step_end, 3);
-        assert_eq!(segs2[0].trajectory.steps[0].step_id, 4);
+        assert_eq!(segs2[0].trajectory.steps[0].step_id, 1);
         assert_eq!(cursor.flushed_step_idx, 3);
         assert_eq!(cursor.next_segment_idx, 3);
     }

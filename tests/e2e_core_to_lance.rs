@@ -99,7 +99,9 @@ async fn multi_harness_core_normalize_segment_append_and_compact_e2e() {
     );
 
     assert_eq!(stored[1].trajectory_id, "claude-code:cc-1:1");
-    assert_eq!(stored[1].trajectory.steps[0].step_id, 3);
+    assert_eq!(stored[1].step_start, 2);
+    assert_eq!(stored[1].step_end, 2);
+    assert_eq!(stored[1].trajectory.steps[0].step_id, 1);
     assert_eq!(
         stored[1].trajectory.steps[0]
             .observation

@@ -5,15 +5,14 @@
 //! ```rust
 //! use agent_trace_core::{AtifSource, NormalizedStep, SessionMetadata};
 //! use agent_trace_lance::{
-//!     append_segments, compact_staging_to_target, read_segments, segment_steps, SegmentConfig,
+//!     append_segments, compact_dataset, read_segments, segment_steps, SegmentConfig,
 //!     SessionCursor,
 //! };
 //!
 //! # #[tokio::main]
 //! # async fn main() -> Result<(), Box<dyn std::error::Error>> {
 //! let dir = tempfile::tempdir()?;
-//! let staging_uri = dir.path().join("staging.lance");
-//! let compacted_uri = dir.path().join("compacted.lance");
+//! let dataset_uri = dir.path().join("traces.lance");
 //!
 //! let mut cursor = SessionCursor::new("claude-code", "sess-1");
 //! let steps = vec![
@@ -36,19 +35,12 @@
 //!     &mut cursor,
 //!     &SegmentConfig::default(),
 //! )?;
-//! let receipts = append_segments(staging_uri.to_str().unwrap(), &segments).await?;
+//! let receipts = append_segments(dataset_uri.to_str().unwrap(), &segments).await?;
 //! assert_eq!(receipts.len(), 1);
 //! assert_eq!(receipts[0].row_offset, 0);
 //!
-//! let promoted = compact_staging_to_target(
-//!     staging_uri.to_str().unwrap(),
-//!     compacted_uri.to_str().unwrap(),
-//!     true,
-//! )
-//! .await?;
-//! assert_eq!(promoted.len(), 1);
-//!
-//! let roundtrip = read_segments(compacted_uri.to_str().unwrap()).await?;
+//! let _report = compact_dataset(dataset_uri.to_str().unwrap(), None).await?;
+//! let roundtrip = read_segments(dataset_uri.to_str().unwrap()).await?;
 //! assert_eq!(roundtrip, segments);
 //! # Ok(())
 //! # }
@@ -67,7 +59,6 @@ pub use segment::{
     DEFAULT_REDACTION_VERSION,
 };
 pub use writer::{
-    append_segments, compact_dataset, compact_staging_to_target, promote_segments_to_target,
-    read_segments, read_segments_by_ids, CompactionPolicy, CompactionReport, LanceTarget,
+    append_segments, compact_dataset, read_segments, CompactionReport, LanceTarget,
     WrittenSegmentReceipt,
 };

@@ -1,10 +1,10 @@
-//! Lance dataset persistence, scanning, and fragment/staging compaction for ATIF segments.
+//! Lance dataset persistence, scanning, and native Lance SDK compaction for ATIF segments.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::fmt;
 use std::sync::Arc;
 
-use arrow_array::{Array, RecordBatchIterator, StringArray};
+use arrow_array::RecordBatchIterator;
 use futures::TryStreamExt;
 use lance::dataset::builder::DatasetBuilder;
 use lance::dataset::optimize::{compact_files, CompactionOptions};
@@ -123,8 +123,6 @@ impl From<&Self> for LanceTarget {
 }
 
 /// Location receipt returned after persisting a [`TraceSegment`] into a Lance dataset.
-///
-/// Maps directly to `agent_sessions.segments.{staging,compacted}_lance_{uri,row_offset,ver}`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WrittenSegmentReceipt {
     /// Segment `trajectory_id` that was written.
@@ -139,7 +137,7 @@ pub struct WrittenSegmentReceipt {
     pub lance_version: u64,
 }
 
-/// Summary returned after compacting fragments inside a Lance dataset.
+/// Summary returned after compacting fragments via Lance's native `compact_files`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct CompactionReport {
     /// Number of small fragments rewritten/removed.
@@ -153,58 +151,6 @@ pub struct CompactionReport {
     /// Dataset version after compaction (unchanged when no compaction was required).
     pub lance_version: u64,
 }
-
-/// Policy controlling when and how staged segments are promoted and compacted.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CompactionPolicy {
-    /// Minimum number of eligible (new, non-quarantined) segments required before triggering
-    /// promotion and compaction (must be `>= 1`).
-    pub min_segments_to_compact: usize,
-    /// Whether segments marked `quarantined = true` are skipped during promotion.
-    pub exclude_quarantined: bool,
-    /// Optional override for Lance's `CompactionOptions::target_rows_per_fragment`.
-    pub target_rows_per_fragment: Option<usize>,
-}
-
-impl Default for CompactionPolicy {
-    fn default() -> Self {
-        Self {
-            min_segments_to_compact: 1,
-            exclude_quarantined: true,
-            target_rows_per_fragment: None,
-        }
-    }
-}
-
-impl CompactionPolicy {
-    /// Returns `true` when `pending_segments` meets the configured compaction trigger threshold.
-    pub const fn should_compact(&self, pending_segments: usize) -> bool {
-        pending_segments > 0 && pending_segments >= self.min_segments_to_compact
-    }
-
-    fn validate(&self) -> Result<()> {
-        if self.min_segments_to_compact == 0 {
-            return Err(LanceTraceError::InvalidInput(
-                "CompactionPolicy::min_segments_to_compact must be >= 1".to_owned(),
-            ));
-        }
-        if self.target_rows_per_fragment == Some(0) {
-            return Err(LanceTraceError::InvalidInput(
-                "CompactionPolicy::target_rows_per_fragment must be >= 1 when set".to_owned(),
-            ));
-        }
-        Ok(())
-    }
-
-    fn to_compaction_options(&self) -> Option<CompactionOptions> {
-        self.target_rows_per_fragment.map(|rows| CompactionOptions {
-            target_rows_per_fragment: rows,
-            ..CompactionOptions::default()
-        })
-    }
-}
-
-const TRAJECTORY_ID_FILTER_CHUNK_SIZE: usize = 512;
 
 /// Create (if absent) or append `segments` into a Lance dataset at `target`.
 ///
@@ -294,40 +240,7 @@ pub async fn read_segments(target: impl Into<LanceTarget>) -> Result<Vec<TraceSe
     Ok(segments)
 }
 
-/// Scan and decode only the [`TraceSegment`]s whose `trajectory_id` appears in `trajectory_ids`.
-///
-/// Large ID slices are automatically chunked into bounded SQL `IN (...)` predicates.
-/// Passing an empty slice is a no-op and returns an empty `Vec`.
-///
-/// # Errors
-///
-/// Returns [`LanceTraceError::InvalidInput`] if `target.uri` is blank or decoded columns are
-/// invalid, or propagates Lance/JSON/ATIF errors.
-pub async fn read_segments_by_ids(
-    target: impl Into<LanceTarget>,
-    trajectory_ids: &[String],
-) -> Result<Vec<TraceSegment>> {
-    let target = target.into();
-    target.validate("uri")?;
-    if trajectory_ids.is_empty() {
-        return Ok(Vec::new());
-    }
-
-    let dataset = target.open_dataset().await?;
-    let mut segments = Vec::new();
-    for chunk in trajectory_ids.chunks(TRAJECTORY_ID_FILTER_CHUNK_SIZE) {
-        let filter_sql = build_trajectory_id_in_filter(chunk);
-        let mut scanner = dataset.scan();
-        scanner.filter(&filter_sql)?;
-        let mut stream = scanner.try_into_stream().await?;
-        while let Some(batch) = stream.try_next().await? {
-            segments.extend(record_batch_to_segments(&batch)?);
-        }
-    }
-    Ok(segments)
-}
-
-/// Compact small fragments in-place on an existing Lance dataset at `target`.
+/// Compact fragments in-place on an existing Lance dataset via Lance's native `compact_files`.
 ///
 /// When `options` is `None`, Lance's default [`CompactionOptions`] are used.
 ///
@@ -353,141 +266,6 @@ pub async fn compact_dataset(
     })
 }
 
-/// Promote segments from a staging Lance dataset (`staging`) into a compacted target Lance
-/// dataset (`target`) according to `policy`.
-///
-/// - When `trajectory_ids` is `Some(ids)`, only those specific IDs are scanned from `staging`
-///   (O(delta) instead of scanning the entire staging table).
-/// - When `trajectory_ids` is `None`, all rows in `staging` are considered.
-/// - Segments already present in `target` (by `trajectory_id`) and, when
-///   `policy.exclude_quarantined` is `true`, quarantined segments are skipped.
-/// - If the number of eligible segments is below `policy.min_segments_to_compact`, promotion is
-///   skipped and an empty `Vec` is returned.
-///
-/// # Errors
-///
-/// Returns [`LanceTraceError::InvalidInput`] if either URI is blank/identical or `policy` is
-/// invalid, or propagates Lance/Arrow/ATIF errors from reading, appending, or compacting.
-pub async fn promote_segments_to_target(
-    staging: impl Into<LanceTarget>,
-    target: impl Into<LanceTarget>,
-    trajectory_ids: Option<&[String]>,
-    policy: &CompactionPolicy,
-) -> Result<Vec<WrittenSegmentReceipt>> {
-    policy.validate()?;
-    let staging = staging.into();
-    let target = target.into();
-    staging.validate("staging_uri")?;
-    target.validate("target_uri")?;
-    if staging.uri.trim() == target.uri.trim() {
-        return Err(LanceTraceError::InvalidInput(
-            "staging_uri and target_uri must be distinct; use compact_dataset for in-place compaction"
-                .to_owned(),
-        ));
-    }
-
-    let staging_segments = match trajectory_ids {
-        Some([]) => return Ok(Vec::new()),
-        Some(ids) => read_segments_by_ids(&staging, ids).await?,
-        None => read_segments(&staging).await?,
-    };
-
-    let mut seen_ids = load_existing_trajectory_ids(&target).await?;
-    let mut to_promote = Vec::new();
-    for seg in staging_segments {
-        if policy.exclude_quarantined && seg.quarantined {
-            continue;
-        }
-        if seen_ids.insert(seg.trajectory_id.clone()) {
-            to_promote.push(seg);
-        }
-    }
-
-    if !policy.should_compact(to_promote.len()) {
-        return Ok(Vec::new());
-    }
-
-    let mut receipts = append_segments(&target, &to_promote).await?;
-    let report = compact_dataset(&target, policy.to_compaction_options()).await?;
-    for receipt in &mut receipts {
-        receipt.lance_version = report.lance_version;
-    }
-    Ok(receipts)
-}
-
-/// Promote all eligible segments from `staging` into `target` using default
-/// [`CompactionPolicy`] thresholds (`min_segments_to_compact = 1`).
-///
-/// Convenience wrapper around [`promote_segments_to_target`].
-///
-/// # Errors
-///
-/// Returns [`LanceTraceError::InvalidInput`] if either URI is blank or identical, or propagates
-/// Lance/Arrow/ATIF errors from reading, appending, or compacting.
-pub async fn compact_staging_to_target(
-    staging: impl Into<LanceTarget>,
-    target: impl Into<LanceTarget>,
-    exclude_quarantined: bool,
-) -> Result<Vec<WrittenSegmentReceipt>> {
-    let policy = CompactionPolicy {
-        exclude_quarantined,
-        ..CompactionPolicy::default()
-    };
-    promote_segments_to_target(staging, target, None, &policy).await
-}
-
-fn build_trajectory_id_in_filter(ids: &[String]) -> String {
-    let mut sql = String::from("trajectory_id IN (");
-    for (idx, id) in ids.iter().enumerate() {
-        if idx > 0 {
-            sql.push_str(", ");
-        }
-        sql.push('\'');
-        for ch in id.chars() {
-            if ch == '\'' {
-                sql.push_str("''");
-            } else {
-                sql.push(ch);
-            }
-        }
-        sql.push('\'');
-    }
-    sql.push(')');
-    sql
-}
-
-async fn load_existing_trajectory_ids(target: &LanceTarget) -> Result<HashSet<String>> {
-    let dataset = match target.open_dataset().await {
-        Ok(ds) => ds,
-        Err(lance::Error::DatasetNotFound { .. } | lance::Error::NotFound { .. }) => {
-            return Ok(HashSet::new());
-        }
-        Err(err) => return Err(err.into()),
-    };
-
-    let mut scanner = dataset.scan();
-    scanner.project(&["trajectory_id"])?;
-    let mut stream = scanner.try_into_stream().await?;
-
-    let mut ids = HashSet::new();
-    while let Some(batch) = stream.try_next().await? {
-        let col = batch
-            .column_by_name("trajectory_id")
-            .and_then(|c| c.as_any().downcast_ref::<StringArray>())
-            .ok_or_else(|| {
-                LanceTraceError::InvalidInput(
-                    "target dataset missing Utf8 'trajectory_id' column".to_owned(),
-                )
-            })?;
-        for row in 0..col.len() {
-            if !col.is_null(row) {
-                ids.insert(col.value(row).to_owned());
-            }
-        }
-    }
-    Ok(ids)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -497,52 +275,17 @@ mod tests {
         let plain = LanceTarget::from("/tmp/local.lance");
         assert!(plain.object_store_params().is_none());
 
-        let cloud = LanceTarget::new("s3://bucket/staging.lance")
+        let cloud = LanceTarget::new("s3://bucket/traces.lance")
             .with_option("aws_access_key_id", "AKIA_FAKE")
             .with_option("aws_secret_access_key", "super-secret-value")
             .with_option("aws_region", "us-west-2");
 
         assert!(cloud.object_store_params().is_some());
         let debug_str = format!("{cloud:?}");
-        assert!(debug_str.contains("s3://bucket/staging.lance"));
+        assert!(debug_str.contains("s3://bucket/traces.lance"));
         assert!(debug_str.contains("aws_access_key_id"));
         assert!(debug_str.contains("aws_secret_access_key"));
         assert!(!debug_str.contains("super-secret-value"));
         assert!(!debug_str.contains("AKIA_FAKE"));
-    }
-
-    #[test]
-    fn compaction_policy_threshold_and_filter_escaping() {
-        let policy = CompactionPolicy {
-            min_segments_to_compact: 3,
-            exclude_quarantined: true,
-            target_rows_per_fragment: Some(10_000),
-        };
-        assert!(!policy.should_compact(0));
-        assert!(!policy.should_compact(2));
-        assert!(policy.should_compact(3));
-        assert!(policy.validate().is_ok());
-        assert_eq!(
-            policy
-                .to_compaction_options()
-                .unwrap()
-                .target_rows_per_fragment,
-            10_000
-        );
-
-        let bad = CompactionPolicy {
-            min_segments_to_compact: 0,
-            ..CompactionPolicy::default()
-        };
-        assert!(bad.validate().is_err());
-
-        let sql = build_trajectory_id_in_filter(&[
-            "claude-code:s1:0".to_owned(),
-            "custom:it's-quoted:1".to_owned(),
-        ]);
-        assert_eq!(
-            sql,
-            "trajectory_id IN ('claude-code:s1:0', 'custom:it''s-quoted:1')"
-        );
     }
 }
